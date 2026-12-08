@@ -26,6 +26,10 @@ typedef struct {
     void (*on_segment_begin)(void *ctx, const SegStats *seg);
     /* Called when the last sample of a segment has been consumed. */
     void (*on_segment_end)(void *ctx, const SegStats *seg);
+    /* Called once per consumed sample (may be NULL). seg_seq is the
+     * 0-based transmission number; global_idx the ordinal in the stream. */
+    void (*on_sample)(void *ctx, const SegStats *seg, double value,
+                      uint64_t global_idx, uint64_t seg_seq);
     void *ctx;
 
     uint64_t total_samples;

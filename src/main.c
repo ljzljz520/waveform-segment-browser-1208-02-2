@@ -9,6 +9,7 @@ int cmd_verify(void);
 int cmd_perf(uint64_t rate, uint64_t duration);
 int cmd_source(uint64_t rate, uint64_t duration);
 int cmd_ingest(uint64_t expect);
+int cmd_alarm(int argc, char **argv);
 int ui_run(int data_fd);
 
 static uint64_t arg_u64(const char *name, const char *val)
@@ -35,6 +36,8 @@ static int usage(void)
         "  wavebrowse tape            输出内置试带字节到 stdout\n"
         "  wavebrowse source --rate R --duration S   生成测试流到 stdout\n"
         "  wavebrowse ingest [--expect N]            从 stdin 解析并核对点数\n"
+        "  wavebrowse alarm --channel C --limit L (--stdin|--file F|--tape)\n"
+        "                      [--rehearsal] [--audition]  现场报警/静默排练\n"
         "  wavebrowse perf [--rate R] [--duration S] 双线程持续输入基准 (默认 40000点/秒 600秒)\n");
     return 0;
 }
@@ -106,6 +109,9 @@ int main(int argc, char **argv)
         }
         return cmd_ingest(expect);
     }
+
+    if (!strcmp(cmd, "alarm"))
+        return cmd_alarm(argc, argv);
 
     fprintf(stderr, "未知命令: %s\n", cmd);
     return usage(), 2;

@@ -3,7 +3,8 @@ CFLAGS  ?= -O2 -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -D_DEFAU
 LDLIBS   = -lpthread -lm
 
 SRC = src/format.c src/stats.c src/parser.c src/tape.c src/app.c \
-      src/util.c src/gen.c src/perf.c src/ui.c src/selftest.c src/main.c
+      src/util.c src/gen.c src/perf.c src/ui.c src/alarm.c src/alarmcli.c \
+      src/selftest.c src/main.c
 OBJ = $(SRC:src/%.c=build/%.o)
 
 wavebrowse: $(OBJ)

@@ -4,10 +4,13 @@
  * The model (App) lives in app.c and is unit-tested headless; this file
  * only renders its state and forwards events.
  */
+#include "alarm.h"
 #include "app.h"
 #include "parser.h"
 #include "tape.h"
 #include "util.h"
+#include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -19,9 +22,16 @@
 #include <termios.h>
 #include <unistd.h>
 
+typedef enum { PR_NONE, PR_CHANNEL, PR_LIMIT } PromptKind;
+
 typedef struct {
     App app;
     Parser parser;
+    AlarmEngine alarm;
+    AlarmEvent  last_event;
+    int      have_event;
+    PromptKind prompt;
+    char     input[40];
     int data_fd;          /* live stream fd, -1 for static tape */
     int key_fd;
     int running;
@@ -51,6 +61,36 @@ static void on_end(void *ctx, const SegStats *seg)
     Ui *ui = ctx;
     app_push_segment(&ui->app, seg);
     app_set_live(&ui->app, NULL);
+}
+
+static void on_sample(void *ctx, const SegStats *seg, double v,
+                      uint64_t global_idx, uint64_t seg_seq)
+{
+    (void)seg_seq;
+    Ui *ui = ctx;
+    AlarmEngine *e = &ui->alarm;
+    if (!e->armed) return;
+    uint64_t local = seg->seen - 1;
+    int64_t ts_ns = seg->hdr.start_ns +
+                    (int64_t)(local * seg->hdr.period_ns);
+    alarm_feed(e, seg->hdr.channel, v, ts_ns, global_idx,
+               seg->hdr.start_ns, local);
+}
+
+static void on_alarm(void *ctx, const AlarmEvent *ev)
+{
+    Ui *ui = ctx;
+    if (!ev) {
+        fputc('\a', stdout);           /* audition: one ring, no receipt */
+        fflush(stdout);
+        return;
+    }
+    if (ev->live) {
+        fputc('\a', stdout);
+        fflush(stdout);
+    }
+    ui->last_event = *ev;
+    ui->have_event = 1;
 }
 
 /* ---------- terminal ---------- */
@@ -133,12 +173,19 @@ static void render(Ui *ui, Out *o)
     /* title bar */
     int cur_seg = app_seg_at(a, a->cursor);
     out_at(o, 0, 0);
+    const char *arm_txt;
+    if (ui->alarm.armed)
+        arm_txt = ui->alarm.live ? "现场布防" : "排练静默";
+    else
+        arm_txt = "未布防";
     out(o, "\x1b[7m 波形浏览器 wavebrowse \x1b[0m 段 %d/%d 位置 %llu/%llu "
-           "%llu点/列 %s",
+           "%llu点/列 %s 报警[%s 通道=%u 限值=%g 事件=%zu]",
            cur_seg + 1, nseg,
            (unsigned long long)a->cursor, (unsigned long long)total,
            (unsigned long long)a->spc,
-           a->playing ? "▶播放" : "■暂停");
+           a->playing ? "▶播放" : "■暂停",
+           arm_txt, (unsigned)ui->alarm.channel, ui->alarm.limit,
+           ui->alarm.events);
 
     /* junction marker row */
     {
@@ -232,13 +279,77 @@ static void render(Ui *ui, Out *o)
             t0, (unsigned long long)s->hdr.period_ns);
     }
     out_at(o, pr + 4, 0);
-    out(o, "\x1b[2m[拖动]移动光标 [空格]逐段播放 [n/p]跳段 [+/-]缩放 "
-           "[←/→]移动 [0]全览 [q]退出\x1b[0m");
+    if (ui->have_event) {
+        const AlarmEvent *ev = &ui->last_event;
+        out(o, "%s 回执#%u 通道=%u 限值=%g 第三点=%llu 值=%.6g 跨传输=%d",
+            ev->live ? "\x1b[1;31m现场报警" : "\x1b[1;35m排练回放",
+            ev->id, (unsigned)ev->channel, ev->limit,
+            (unsigned long long)ev->third_global, ev->third_value,
+            ev->transmissions);
+        out(o, "\x1b[0m");
+    } else {
+        out(o, "\x1b[2m暂无报警回执\x1b[0m");
+    }
+    out_at(o, pr + 5, 0);
+    out(o, "\x1b[2m[空格]逐段 [n/p]跳段 [+/-]缩放 [0]全览 [c]通道 [l]限值 "
+           "[a]布防 [b]试听 [r]排练 [q]退出\x1b[0m");
 
-    out_at(o, ui->rows - 1, 0);
+    if (ui->prompt != PR_NONE) {
+        out_at(o, ui->rows - 1, 0);
+        out(o, "\x1b[7m %s%s \x1b[0m",
+            ui->prompt == PR_CHANNEL ? "报警通道(0-65535): " : "超限阈值: ",
+            ui->input);
+    }
+    out_at(o, ui->rows - 1, ui->cols - 1);
 }
 
 /* ---------- input ---------- */
+
+static void prompt_start(Ui *ui, PromptKind kind)
+{
+    ui->prompt = kind;
+    ui->input[0] = '\0';
+}
+
+/* Enter on a prompt: update the watched channel/limit without changing
+ * the armed/disarmed state (configuring a value is not arming). Returns
+ * 1 if the prompt stays open on a bad value, 0 once accepted. */
+static int prompt_commit(Ui *ui)
+{
+    char *end = NULL;
+    errno = 0;
+    int was_armed = ui->alarm.armed;
+    int was_live = ui->alarm.live;
+    if (ui->prompt == PR_CHANNEL) {
+        unsigned long v = strtoul(ui->input, &end, 10);
+        if (errno || !end || *end || v > 65535) { prompt_start(ui, PR_CHANNEL); return 1; }
+        alarm_config(&ui->alarm, (uint16_t)v, ui->alarm.limit, was_live);
+    } else {
+        double v = strtod(ui->input, &end);
+        if (errno || !end || *end) { prompt_start(ui, PR_LIMIT); return 1; }
+        alarm_config(&ui->alarm, ui->alarm.channel, v, was_live);
+    }
+    if (!was_armed) alarm_disarm(&ui->alarm);
+    ui->prompt = PR_NONE;
+    return 0;
+}
+
+static void run_rehearsal(Ui *ui)
+{
+    /* Silent replay of the record in view: fresh engine, bell suppressed. */
+    alarm_config(&ui->alarm, ui->alarm.channel, ui->alarm.limit, 0);
+    if (ui->data_fd < 0) {
+        size_t len;
+        const uint8_t *t = tape_bytes(&len);
+        Parser replay;
+        parser_init(&replay);
+        replay.on_sample = on_sample;
+        replay.ctx = ui;
+        parser_feed(&replay, t, len);
+    }
+    /* live streams are already seen samples; re-reading the fd is not
+     * possible, so rehearsal covers the retained segments on stream end */
+}
 
 static void zoom(App *a, int dir)
 {
@@ -286,6 +397,34 @@ static int handle_input(Ui *ui, const char *buf, int n)
 {
     App *a = &ui->app;
     unsigned char c = buf[0];
+
+    if (ui->prompt != PR_NONE) {
+        if (c == 0x1b) {
+            if (n >= 3 && buf[1] == '[') {
+                int len = 3;
+                while (len < n && buf[len] >= '0' && buf[len] <= '9') len++;
+                if (len < n && buf[len] == ';') {
+                    len++;
+                    while (len < n && buf[len] >= '0' && buf[len] <= '9') len++;
+                }
+                if (len < n) len++;
+                return len;           /* arrows/keys: swallow */
+            }
+            ui->prompt = PR_NONE;     /* ESC cancels */
+            return 1;
+        }
+        if (c == '\r' || c == '\n') { prompt_commit(ui); return 1; }
+        if (c == 0x7f || c == 0x08) {
+            size_t l = strlen(ui->input);
+            if (l) ui->input[l - 1] = '\0';
+            return 1;
+        }
+        size_t l = strlen(ui->input);
+        int ok = (ui->prompt == PR_CHANNEL) ? isdigit(c)
+                 : (isdigit(c) || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E');
+        if (ok && l + 1 < sizeof(ui->input)) ui->input[l] = (char)c, ui->input[l + 1] = '\0';
+        return 1;
+    }
 
     if (c == 0x1b && n >= 3 && buf[1] == '[' && buf[2] == '<') {
         /* SGR mouse: ESC [ < b ; x ; y (M|m) */
@@ -352,6 +491,14 @@ static int handle_input(Ui *ui, const char *buf, int n)
     case '+': case '=': zoom(a, +1); break;
     case '-': case '_': zoom(a, -1); break;
     case '0': fit_all(a); break;
+    case 'c': prompt_start(ui, PR_CHANNEL); break;
+    case 'l': prompt_start(ui, PR_LIMIT); break;
+    case 'a':
+        if (ui->alarm.armed) alarm_disarm(&ui->alarm);
+        else alarm_config(&ui->alarm, ui->alarm.channel, ui->alarm.limit, 1);
+        break;
+    case 'b': alarm_audition(&ui->alarm); break;
+    case 'r': run_rehearsal(ui); break;
     }
     return 1;
 }
@@ -368,7 +515,13 @@ int ui_run(int data_fd)
     parser_init(&ui.parser);
     ui.parser.on_segment_begin = on_begin;
     ui.parser.on_segment_end = on_end;
+    ui.parser.on_sample = on_sample;
     ui.parser.ctx = &ui;
+    alarm_init(&ui.alarm);
+    ui.alarm.on_event = on_alarm;
+    ui.alarm.ctx = &ui;
+    ui.alarm.channel = TAPE_CHANNEL;
+    if (data_fd >= 0) alarm_config(&ui.alarm, TAPE_CHANNEL, 1.0, 1);
 
     ui.key_fd = isatty(STDIN_FILENO) ? STDIN_FILENO : open("/dev/tty", O_RDONLY);
     if (ui.key_fd < 0) {

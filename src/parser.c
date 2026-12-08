@@ -35,6 +35,8 @@ static int consume_byte(Parser *p, uint8_t b)
     double v = f64_from_le(p->sbuf);
     p->slen = 0;
     segstats_add(&p->cur, v);
+    if (p->on_sample)
+        p->on_sample(p->ctx, &p->cur, v, p->total_samples, p->total_segments);
     p->total_samples++;
     if (p->payload_left == 0) {
         p->total_segments++;

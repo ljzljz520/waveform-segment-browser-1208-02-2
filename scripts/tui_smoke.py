@@ -78,6 +78,34 @@ def main():
         assert "两段交界处" in text, "playback did not pause at junction"
         assert "位置 341/574" in text, "playhead not at junction"
 
+        # alarm panel: channel/limit prompts, arm, audition, rehearsal
+        text = read_all(fd, 0.5).decode("utf-8", "replace")
+        assert "报警[" in text, "alarm status missing in title bar"
+        assert "未布防" in text, "built-in tape must start disarmed"
+
+        os.write(fd, b"c3\r")           # set channel 3 via prompt
+        text = read_all(fd, 0.5).decode("utf-8", "replace")
+        assert "通道=3" in text, "channel prompt not applied"
+
+        os.write(fd, b"l1.5\r")         # set limit via prompt
+        text = read_all(fd, 0.5).decode("utf-8", "replace")
+        assert "限值=1.5" in text, "limit prompt not applied"
+
+        os.write(fd, b"b")              # audition: exactly one BEL
+        after = read_all(fd, 0.5)
+        assert after.count(b"\x07") == 1, "audition must ring exactly once"
+
+        os.write(fd, b"a")              # arm live
+        text = read_all(fd, 0.5).decode("utf-8", "replace")
+        assert "现场布防" in text, "arm did not switch to live mode"
+        os.write(fd, b"a")              # disarm
+        text = read_all(fd, 0.5).decode("utf-8", "replace")
+        assert "未布防" in text, "disarm failed"
+
+        os.write(fd, b"r")              # silent rehearsal of the old tape
+        text = read_all(fd, 1.0).decode("utf-8", "replace")
+        assert "排练" in text, "rehearsal receipt/status missing"
+
         os.write(fd, b"q")
         read_all(fd, 0.5)
         _, status = os.waitpid(pid, 0)
